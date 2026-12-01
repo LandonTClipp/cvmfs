@@ -996,5 +996,125 @@ TYPED_TEST(T_Uploaders, PlaceBootstrappingShortcut) {
       TestFixture::AbsoluteDestinationPath(digest.MakeAlternativePath()));
 }
 
+
+//------------------------------------------------------------------------------
+
+
+/**
+ * Port of the mockup server for the session token tests, different from
+ * CVMFS_S3_TEST_MOCKUP_SERVER_PORT
+ */
+#define CVMFS_S3_TEST_SESSION_TOKEN_PORT 8084
+
+/**
+ * Accepts every request and remembers the headers of the last one
+ */
+static HTTPResponse S3RecordHeadersHandler(const HTTPRequest &req, void *data) {
+  HTTPHeaderList *headers = static_cast<HTTPHeaderList *>(data);
+  *headers = req.headers;
+  return HTTPResponse();
+}
+
+static std::string FindHeader(const HTTPHeaderList &headers,
+                              const std::string &key) {
+  for (unsigned i = 0; i < headers.size(); ++i) {
+    if (ToUpper(headers[i].first) == ToUpper(key))
+      return Trim(headers[i].second, true /* trim_newline */);
+  }
+  return "";
+}
+
+/**
+ * Uploads a file through the S3 uploader with the given extra lines in s3.conf
+ * and returns the headers the S3 endpoint received.
+ */
+static void UploadAndRecordHeaders(const std::string &extra_conf,
+                                   HTTPHeaderList *headers) {
+  const std::string sandbox = CreateTempDir("./cvmfs_ut_s3_session_token");
+  ASSERT_FALSE(sandbox.empty());
+  const std::string conf_path = sandbox + "/s3.conf";
+  const std::string file_path = sandbox + "/file";
+  ASSERT_TRUE(SafeWriteToFile(
+      "CVMFS_S3_ACCESS_KEY=ACCESSKEY\n"
+      "CVMFS_S3_SECRET_KEY=SECRETKEY\n"
+      "CVMFS_S3_BUCKET=testbucket\n"
+      "CVMFS_S3_HOST=127.0.0.1\n"
+      "CVMFS_S3_DNS_BUCKETS=false\n"
+      "CVMFS_S3_PEEK_BEFORE_PUT=false\n"
+      "CVMFS_S3_PORT="
+          + StringifyInt(CVMFS_S3_TEST_SESSION_TOKEN_PORT) + "\n" + extra_conf,
+      conf_path, 0600));
+  ASSERT_TRUE(SafeWriteToFile("content", file_path, 0600));
+
+  MockHTTPServer http_server(CVMFS_S3_TEST_SESSION_TOKEN_PORT);
+  http_server.SetResponseCallback(S3RecordHeadersHandler, headers);
+  ASSERT_TRUE(http_server.Start());
+
+  const SpoolerDefinition sd("S3," + sandbox + ",testdata@" + conf_path,
+                             shash::kSha1);
+  AbstractUploader *uploader = AbstractUploader::Construct(sd);
+  ASSERT_NE(static_cast<AbstractUploader *>(NULL), uploader);
+  UploadCallbacks delegate;
+  uploader->UploadFile(
+      file_path, "file",
+      AbstractUploader::MakeClosure(&UploadCallbacks::SimpleUploadClosure,
+                                    &delegate, UploaderResults(0, file_path)));
+  uploader->WaitForUpload();
+  EXPECT_EQ(1, delegate.simple_upload_invocations.load());
+  uploader->TearDown();
+  delete uploader;
+
+  // Joins the server thread, the headers are safe to read afterwards
+  ASSERT_TRUE(http_server.Stop());
+  RemoveTree(sandbox);
+}
+
+
+TEST(T_S3UploaderSessionToken, None) {
+  HTTPHeaderList headers;
+  UploadAndRecordHeaders("CVMFS_S3_REGION=us-east-1\n", &headers);
+  EXPECT_FALSE(FindHeader(headers, "Authorization").empty());
+  EXPECT_EQ("", FindHeader(headers, "X-Amz-Security-Token"));
+}
+
+
+TEST(T_S3UploaderSessionToken, AwsV4) {
+  HTTPHeaderList headers;
+  UploadAndRecordHeaders("CVMFS_S3_REGION=us-east-1\n"
+                         "CVMFS_S3_SESSION_TOKEN=TOKEN+abc/def==\n",
+                         &headers);
+  EXPECT_EQ("TOKEN+abc/def==", FindHeader(headers, "X-Amz-Security-Token"));
+  // The token must be part of the signature
+  EXPECT_NE(std::string::npos, FindHeader(headers, "Authorization")
+                                   .find("x-amz-date;x-amz-security-token,"));
+}
+
+
+TEST(T_S3UploaderSessionToken, AwsV2) {
+  HTTPHeaderList headers;
+  UploadAndRecordHeaders("CVMFS_S3_SESSION_TOKEN=TOKEN+abc/def==\n", &headers);
+  EXPECT_EQ("TOKEN+abc/def==", FindHeader(headers, "X-Amz-Security-Token"));
+}
+
+
+TEST(T_S3UploaderSessionToken, AzureUnsupported) {
+  const std::string sandbox = CreateTempDir("./cvmfs_ut_s3_session_token");
+  ASSERT_FALSE(sandbox.empty());
+  const std::string conf_path = sandbox + "/s3.conf";
+  ASSERT_TRUE(SafeWriteToFile("CVMFS_S3_ACCESS_KEY=ACCESSKEY\n"
+                              "CVMFS_S3_SECRET_KEY=SECRETKEY\n"
+                              "CVMFS_S3_BUCKET=testbucket\n"
+                              "CVMFS_S3_HOST=127.0.0.1\n"
+                              "CVMFS_S3_FLAVOR=azure\n"
+                              "CVMFS_S3_SESSION_TOKEN=TOKEN\n",
+                              conf_path, 0600));
+  const SpoolerDefinition sd("S3," + sandbox + ",testdata@" + conf_path,
+                             shash::kSha1);
+  SetAltLogFunc(LogSupress);
+  EXPECT_THROW(AbstractUploader::Construct(sd), std::runtime_error);
+  SetAltLogFunc(NULL);
+  RemoveTree(sandbox);
+}
+
 }  // namespace upload
                       

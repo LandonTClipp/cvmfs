@@ -53,6 +53,73 @@ TEST(T_S3Fanout, DetectThrottleIndicator) {
 }
 
 
+TEST(T_S3Fanout, MkV2CanonicalAmzHeaders) {
+  EXPECT_EQ("", s3fanout::MkV2CanonicalAmzHeaders("", ""));
+  EXPECT_EQ("x-amz-acl:public-read\n",
+            s3fanout::MkV2CanonicalAmzHeaders("public-read", ""));
+
+  // Temporary credentials: the session token is signed, too.  The lines must
+  // be sorted by header name, so the token comes after the ACL.
+  EXPECT_EQ("x-amz-security-token:TOKEN\n",
+            s3fanout::MkV2CanonicalAmzHeaders("", "TOKEN"));
+  EXPECT_EQ("x-amz-acl:public-read\nx-amz-security-token:TOKEN\n",
+            s3fanout::MkV2CanonicalAmzHeaders("public-read", "TOKEN"));
+}
+
+
+TEST(T_S3Fanout, MkV4CanonicalHeaders) {
+  string canonical_headers;
+  string signed_headers;
+
+  // Long-term credentials, with and without content type and ACL
+  s3fanout::MkV4CanonicalHeaders("", "s3.example.org", "", "HASH", "DATE", "",
+                                 &canonical_headers, &signed_headers);
+  EXPECT_EQ("host:s3.example.org\n"
+            "x-amz-content-sha256:HASH\n"
+            "x-amz-date:DATE\n",
+            canonical_headers);
+  EXPECT_EQ("host;x-amz-content-sha256;x-amz-date", signed_headers);
+
+  s3fanout::MkV4CanonicalHeaders("text/plain", "s3.example.org", "public-read",
+                                 "HASH", "DATE", "", &canonical_headers,
+                                 &signed_headers);
+  EXPECT_EQ("content-type:text/plain\n"
+            "host:s3.example.org\n"
+            "x-amz-acl:public-read\n"
+            "x-amz-content-sha256:HASH\n"
+            "x-amz-date:DATE\n",
+            canonical_headers);
+  EXPECT_EQ("content-type;host;x-amz-acl;x-amz-content-sha256;x-amz-date",
+            signed_headers);
+
+  // Temporary credentials: the session token is signed, too.  The headers
+  // must be sorted by name, so the token comes last.
+  s3fanout::MkV4CanonicalHeaders("", "s3.example.org", "", "HASH", "DATE",
+                                 "TOKEN", &canonical_headers, &signed_headers);
+  EXPECT_EQ("host:s3.example.org\n"
+            "x-amz-content-sha256:HASH\n"
+            "x-amz-date:DATE\n"
+            "x-amz-security-token:TOKEN\n",
+            canonical_headers);
+  EXPECT_EQ("host;x-amz-content-sha256;x-amz-date;x-amz-security-token",
+            signed_headers);
+
+  s3fanout::MkV4CanonicalHeaders("text/plain", "s3.example.org", "public-read",
+                                 "HASH", "DATE", "TOKEN", &canonical_headers,
+                                 &signed_headers);
+  EXPECT_EQ("content-type:text/plain\n"
+            "host:s3.example.org\n"
+            "x-amz-acl:public-read\n"
+            "x-amz-content-sha256:HASH\n"
+            "x-amz-date:DATE\n"
+            "x-amz-security-token:TOKEN\n",
+            canonical_headers);
+  EXPECT_EQ("content-type;host;x-amz-acl;x-amz-content-sha256;x-amz-date;"
+            "x-amz-security-token",
+            signed_headers);
+}
+
+
 TEST(T_S3Fanout, MkV2CanonicalResource) {
   // The resource must mirror MkUrl().  With DNS buckets the request path is
   // "/" + object_key, so an empty key keeps the trailing slash; in path style

@@ -76,6 +76,7 @@ S3Uploader::S3Uploader(const SpoolerDefinition &spooler_definition)
   s3fanout::S3FanoutManager::S3Config s3config;
   s3config.access_key = access_key_;
   s3config.secret_key = secret_key_;
+  s3config.session_token = session_token_;
   s3config.hostname_port = host_name_port_;
   s3config.authz_method = authz_method_;
   s3config.region = region_;
@@ -194,6 +195,15 @@ bool S3Uploader::ParseSpoolerDefinition(
                config_path.c_str());
       return false;
     }
+  }
+  // Optional, only set for temporary credentials
+  options_manager.GetValue("CVMFS_S3_SESSION_TOKEN", &session_token_);
+  if (!session_token_.empty() && (authz_method_ == s3fanout::kAuthzAzure)) {
+    LogCvmfs(kLogUploadS3, kLogStderr,
+             "CVMFS_S3_SESSION_TOKEN from '%s' cannot be used with "
+             "CVMFS_S3_FLAVOR=azure",
+             config_path.c_str());
+    return false;
   }
   if (options_manager.GetValue("CVMFS_S3_PEEK_BEFORE_PUT", &parameter)) {
     peek_before_put_ = options_manager.IsOn(parameter);

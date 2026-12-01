@@ -200,6 +200,11 @@ class S3FanoutManager : SingleCopy {
     }
     std::string access_key;
     std::string secret_key;
+    /**
+     * Third part of temporary credentials, e.g. from AWS STS.  Empty for
+     * long-term credentials.
+     */
+    std::string session_token;
     std::string hostname_port;
     AuthzMethods authz_method;
     std::string region;
@@ -351,9 +356,19 @@ class S3FanoutManager : SingleCopy {
   std::string dot_cvmfs_cache_control_header;  // Cache-Control: max-age=...
 };  // S3FanoutManager
 
+std::string MkV2CanonicalAmzHeaders(const std::string &x_amz_acl,
+                                    const std::string &session_token);
 std::string MkV2CanonicalResource(const std::string &bucket,
                                   const std::string &object_key,
                                   bool dns_buckets, bool multi_delete);
+void MkV4CanonicalHeaders(const std::string &content_type,
+                          const std::string &hostname,
+                          const std::string &x_amz_acl,
+                          const std::string &payload_hash,
+                          const std::string &timestamp,
+                          const std::string &session_token,
+                          std::string *canonical_headers,
+                          std::string *signed_headers);
 std::string ComposeDeleteMultiXml(const std::vector<std::string> &keys);
 unsigned ParseDeleteMultiResponse(const std::string &response,
                                   std::vector<std::string> *error_keys,

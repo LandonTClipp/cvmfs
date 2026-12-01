@@ -49,6 +49,22 @@ static string XmlEscape(const string &input) {
 
 
 /**
+ * The CanonicalizedAmzHeaders of an S3 V2 signature: one line for every
+ * x-amz-* request header, sorted by header name.  The session token is only
+ * set for temporary credentials.
+ */
+string MkV2CanonicalAmzHeaders(const string &x_amz_acl,
+                               const string &session_token) {
+  string result;
+  if (!x_amz_acl.empty())
+    result += "x-amz-acl:" + x_amz_acl + "\n";
+  if (!session_token.empty())
+    result += "x-amz-security-token:" + session_token + "\n";
+  return result;
+}
+
+
+/**
  * The CanonicalizedResource of an S3 V2 signature.  It must mirror MkUrl():
  * the server rebuilds the resource from the request path, so any difference,
  * down to a trailing slash, yields SignatureDoesNotMatch.
@@ -66,6 +82,38 @@ string MkV2CanonicalResource(const string &bucket, const string &object_key,
   if (multi_delete)
     resource += "?delete";
   return resource;
+}
+
+
+/**
+ * The CanonicalHeaders and SignedHeaders of an S3 V4 signature.  Both list
+ * the same headers, sorted by header name.  Content type, ACL and session
+ * token are left out if empty; the session token is only set for temporary
+ * credentials.
+ */
+void MkV4CanonicalHeaders(const string &content_type, const string &hostname,
+                          const string &x_amz_acl, const string &payload_hash,
+                          const string &timestamp, const string &session_token,
+                          string *canonical_headers, string *signed_headers) {
+  canonical_headers->clear();
+  signed_headers->clear();
+  if (!content_type.empty()) {
+    *canonical_headers += "content-type:" + content_type + "\n";
+    *signed_headers += "content-type;";
+  }
+  *canonical_headers += "host:" + hostname + "\n";
+  *signed_headers += "host;";
+  if (!x_amz_acl.empty()) {
+    *canonical_headers += "x-amz-acl:" + x_amz_acl + "\n";
+    *signed_headers += "x-amz-acl;";
+  }
+  *canonical_headers += "x-amz-content-sha256:" + payload_hash + "\n"
+                        + "x-amz-date:" + timestamp + "\n";
+  *signed_headers += "x-amz-content-sha256;x-amz-date";
+  if (!session_token.empty()) {
+    *canonical_headers += "x-amz-security-token:" + session_token + "\n";
+    *signed_headers += ";x-amz-security-token";
+  }
 }
 
 
@@ -629,14 +677,13 @@ bool S3FanoutManager::MkV2Authz(const JobInfo &info,
   const string timestamp = RfcTimestamp();
   string to_sign = request + "\n" + payload_hash + "\n" + content_type + "\n"
                    + timestamp + "\n";
-  if (config_.x_amz_acl != "")
-    to_sign += "x-amz-acl:" + config_.x_amz_acl
-               + "\n";  // CanonicalizedAmzHeaders
+  to_sign += MkV2CanonicalAmzHeaders(config_.x_amz_acl, config_.session_token);
   to_sign += MkV2CanonicalResource(config_.bucket, info.object_key,
                                    config_.dns_buckets,
                                    info.request == JobInfo::kReqDeleteMulti);
+  // Keep the session token out of the debug log
   LogCvmfs(kLogS3Fanout, kLogDebug, "%s string to sign: %s", request.c_str(),
-           to_sign.c_str());
+           ReplaceAll(to_sign, config_.session_token, "<redacted>").c_str());
 
   shash::Any hmac;
   hmac.algorithm = shash::kSha1;
@@ -649,6 +696,8 @@ bool S3FanoutManager::MkV2Authz(const JobInfo &info,
                                      hmac.GetDigestSize())));
   headers->push_back("Date: " + timestamp);
   headers->push_back("X-Amz-Acl: " + config_.x_amz_acl);
+  if (!config_.session_token.empty())
+    headers->push_back("X-Amz-Security-Token: " + config_.session_token);
   if (!payload_hash.empty())
     headers->push_back("Content-MD5: " + payload_hash);
   if (!content_type.empty())
@@ -727,22 +776,11 @@ bool S3FanoutManager::MkV4Authz(const JobInfo &info,
 
   string signed_headers;
   string canonical_headers;
-  if (!content_type.empty()) {
-    signed_headers += "content-type;";
+  MkV4CanonicalHeaders(content_type, canonical_hostname, config_.x_amz_acl,
+                       payload_hash, timestamp, config_.session_token,
+                       &canonical_headers, &signed_headers);
+  if (!content_type.empty())
     headers->push_back("Content-Type: " + content_type);
-    canonical_headers += "content-type:" + content_type + "\n";
-  }
-  if (config_.x_amz_acl != "") {
-    signed_headers += "host;x-amz-acl;x-amz-content-sha256;x-amz-date";
-  } else {
-    signed_headers += "host;x-amz-content-sha256;x-amz-date";
-  }
-  canonical_headers += "host:" + canonical_hostname + "\n";
-  if (config_.x_amz_acl != "") {
-    canonical_headers += "x-amz-acl:" + config_.x_amz_acl + "\n";
-  }
-  canonical_headers += "x-amz-content-sha256:" + payload_hash + "\n"
-                       + "x-amz-date:" + timestamp + "\n";
 
   const string scope = date + "/" + config_.region + "/s3/aws4_request";
   string uri;
@@ -777,6 +815,8 @@ bool S3FanoutManager::MkV4Authz(const JobInfo &info,
   headers->push_back("X-Amz-Acl: " + config_.x_amz_acl);
   headers->push_back("X-Amz-Content-Sha256: " + payload_hash);
   headers->push_back("X-Amz-Date: " + timestamp);
+  if (!config_.session_token.empty())
+    headers->push_back("X-Amz-Security-Token: " + config_.session_token);
   headers->push_back("Authorization: AWS4-HMAC-SHA256 "
                      "Credential="
                      + config_.access_key + "/" + scope
